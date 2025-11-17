@@ -47,7 +47,8 @@ class GraphBuilder:
         llm_manager: LLMManager,
         mcp_client: MCPClient,
         db_manager: DatabaseManager,
-        context_manager: ContextManager
+        context_manager: ContextManager,
+        permission_callback=None
     ):
         """
         Initialize graph builder.
@@ -57,11 +58,15 @@ class GraphBuilder:
             mcp_client: MCP client for tool execution
             db_manager: Database manager for persistence
             context_manager: Context manager for memory
+            permission_callback: Optional callback for requesting tool execution permission
+                                Signature: async (tool_name, arguments) -> tuple[bool, bool]
         """
         self.llm_manager = llm_manager
         self.mcp_client = mcp_client
         self.db_manager = db_manager
         self.context_manager = context_manager
+        self.permission_callback = permission_callback
+        self.always_approve_tools = False  # Session-wide auto-approve flag
         
         # Build the graph
         self.graph = self._build_graph()
@@ -218,31 +223,64 @@ class GraphBuilder:
                 # Parse server and tool name (format: server_name.tool_name)
                 if "." in tool_name:
                     server_name, actual_tool = tool_name.split(".", 1)
+                    full_tool_name = tool_name
                 else:
-                    # Default to first available server
-                    servers = self.mcp_client.get_connected_servers()
-                    server_name = servers[0] if servers else None
+                    # Try to find the tool in built-in servers first
+                    server_name = "filesystem"  # Default to filesystem server
                     actual_tool = tool_name
+                    full_tool_name = f"{server_name}.{actual_tool}"
+                    
+                    # Check if tool exists in filesystem server
+                    all_tools = self.mcp_client.get_all_tools()
+                    if server_name in all_tools:
+                        tool_found = any(t.get('name') == actual_tool for t in all_tools[server_name])
+                        if not tool_found:
+                            logger.warning(f"Tool {tool_name} not found in filesystem server")
+                            state.add_tool_result(tool_name, {"error": f"Tool not found: {tool_name}"}, False)
+                            continue
+                    else:
+                        logger.warning(f"Filesystem server not available")
+                        state.add_tool_result(tool_name, {"error": "Filesystem server not available"}, False)
+                        continue
                 
-                if not server_name:
-                    logger.warning(f"No server available for tool {tool_name}")
-                    state.add_tool_result(tool_name, {"error": "No server available"}, False)
-                    continue
+                # Request permission before execution (if callback provided and not auto-approved)
+                if self.permission_callback and not self.always_approve_tools:
+                    logger.info(f"🔐 Requesting permission for: {full_tool_name}")
+                    approved, always_approve = await self.permission_callback(full_tool_name, arguments)
+                    
+                    if always_approve:
+                        self.always_approve_tools = True
+                        logger.info("✅ Auto-approve enabled for this session")
+                    
+                    if not approved:
+                        logger.warning(f"❌ Tool execution denied by user: {full_tool_name}")
+                        state.add_tool_result(
+                            actual_tool, 
+                            {"error": "Tool execution denied by user"}, 
+                            False
+                        )
+                        continue
                 
                 # Execute tool
-                logger.info(f"Executing tool: {server_name}.{actual_tool}")
+                logger.info(f"🔧 Executing tool: {server_name}.{actual_tool} with args: {arguments}")
                 result = await self.mcp_client.call_tool(server_name, actual_tool, arguments)
                 
                 # Store result
-                state.add_tool_result(tool_name, result, "error" not in result)
+                success = result and "error" not in result
+                state.add_tool_result(actual_tool, result, success)
+                
+                if success:
+                    logger.info(f"✅ Tool {actual_tool} executed successfully")
+                else:
+                    logger.error(f"❌ Tool {actual_tool} failed: {result.get('error') if isinstance(result, dict) else result}")
                 
                 # Save to database
-                await self._save_tool_execution(state, tool_name, arguments, result)
+                await self._save_tool_execution(state, actual_tool, arguments, result)
             
             logger.info(f"Executed {len(state.pending_tool_calls)} tools")
             
         except Exception as e:
-            logger.error(f"Error in execute_tools: {e}")
+            logger.error(f"Error in execute_tools: {e}", exc_info=True)
             state.set_error(str(e))
         
         finally:
@@ -411,21 +449,43 @@ class GraphBuilder:
     
     def _parse_tool_calls(self, state: WorkflowState, response: str) -> None:
         """Parse tool calls from LLM response."""
-        # Simple parser for TOOL_CALL: <name> <json>
+        import json
+        import re
+        
+        # Pattern 1: TOOL_CALL: <name> <json>
+        # Pattern 2: TOOL_CALL <name> <json>
+        # Pattern 3: Use tool: <name> with arguments: <json>
+        
         lines = response.split("\n")
         
         for line in lines:
-            if line.strip().startswith("TOOL_CALL:"):
+            line_stripped = line.strip()
+            
+            # Try pattern 1 and 2: TOOL_CALL: or TOOL_CALL
+            if "TOOL_CALL" in line_stripped.upper():
                 try:
-                    import json
-                    parts = line.replace("TOOL_CALL:", "").strip().split(maxsplit=1)
-                    if len(parts) == 2:
-                        tool_name = parts[0]
-                        arguments = json.loads(parts[1])
+                    # Remove "TOOL_CALL:" or "TOOL_CALL" prefix
+                    cleaned = re.sub(r'^TOOL_CALL:?\s*', '', line_stripped, flags=re.IGNORECASE)
+                    
+                    # Try to split tool name and JSON arguments
+                    # Look for JSON object starting with {
+                    json_start = cleaned.find('{')
+                    if json_start > 0:
+                        tool_name = cleaned[:json_start].strip()
+                        json_str = cleaned[json_start:]
+                        arguments = json.loads(json_str)
                         state.add_tool_call(tool_name, arguments)
-                        logger.debug(f"Parsed tool call: {tool_name}")
+                        logger.info(f"📋 Parsed tool call: {tool_name} with args: {arguments}")
+                    else:
+                        # Try space-separated format
+                        parts = cleaned.split(maxsplit=1)
+                        if len(parts) == 2:
+                            tool_name = parts[0]
+                            arguments = json.loads(parts[1])
+                            state.add_tool_call(tool_name, arguments)
+                            logger.info(f"📋 Parsed tool call: {tool_name} with args: {arguments}")
                 except Exception as e:
-                    logger.warning(f"Failed to parse tool call: {e}")
+                    logger.warning(f"⚠️ Failed to parse tool call from line '{line_stripped}': {e}")
     
     async def _save_tool_execution(
         self,

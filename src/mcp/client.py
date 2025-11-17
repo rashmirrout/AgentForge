@@ -35,6 +35,7 @@ class MCPClient:
         self.db_manager = db_manager
         self.servers: Dict[str, BaseTransport] = {}
         self._tools_cache: Dict[str, List[MCPTool]] = {}
+        self._builtin_servers: Dict[str, Any] = {}  # Built-in Python servers
         
         logger.info("MCP client initialized")
     
@@ -148,6 +149,17 @@ class MCPClient:
         except Exception as e:
             logger.error(f"Error caching tools from {server_name}: {e}")
     
+    def register_builtin_server(self, server_name: str, server_instance: Any) -> None:
+        """
+        Register a built-in Python server (not using transport).
+        
+        Args:
+            server_name: Name of the server
+            server_instance: Server instance with get_tools() and execute_tool() methods
+        """
+        self._builtin_servers[server_name] = server_instance
+        logger.info(f"Registered built-in server: {server_name}")
+    
     async def call_tool(
         self,
         server_name: str,
@@ -155,7 +167,7 @@ class MCPClient:
         arguments: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Execute a tool on a specific server.
+        Execute a tool on a specific server (transport or built-in).
         
         Args:
             server_name: Name of the MCP server
@@ -166,6 +178,14 @@ class MCPClient:
             Tool execution result
         """
         try:
+            # Check if it's a built-in server
+            if server_name in self._builtin_servers:
+                builtin_server = self._builtin_servers[server_name]
+                result = await builtin_server.execute_tool(tool_name, arguments)
+                logger.info(f"Executed tool {tool_name} on built-in server {server_name}")
+                return result
+            
+            # Otherwise use transport
             transport = self.servers.get(server_name)
             if not transport:
                 return {"error": f"Server not connected: {server_name}"}
@@ -184,13 +204,14 @@ class MCPClient:
     
     def get_all_tools(self) -> Dict[str, List[Dict[str, Any]]]:
         """
-        Get all available tools from all servers.
+        Get all available tools from all servers (transport and built-in).
         
         Returns:
             Dictionary mapping server names to their tools
         """
         all_tools = {}
         
+        # Get tools from transport-based servers
         for server_name, transport in self.servers.items():
             tools = transport.get_available_tools()
             tool_schemas = [
@@ -198,6 +219,10 @@ class MCPClient:
                 for tool_name in tools
             ]
             all_tools[server_name] = [t for t in tool_schemas if t]
+        
+        # Get tools from built-in servers
+        for server_name, server_instance in self._builtin_servers.items():
+            all_tools[server_name] = server_instance.get_tools()
         
         return all_tools
     

@@ -33,7 +33,8 @@ class WorkflowManager:
         self,
         llm_manager: LLMManager,
         mcp_client: MCPClient,
-        db_manager: DatabaseManager
+        db_manager: DatabaseManager,
+        permission_callback=None
     ):
         """
         Initialize workflow manager.
@@ -42,20 +43,23 @@ class WorkflowManager:
             llm_manager: LLM manager for AI interactions
             mcp_client: MCP client for tool execution
             db_manager: Database manager for persistence
+            permission_callback: Optional callback for requesting tool execution permission
         """
         self.llm_manager = llm_manager
         self.mcp_client = mcp_client
         self.db_manager = db_manager
+        self.permission_callback = permission_callback
         
         # Initialize context manager
         self.context_manager = ContextManager(llm_manager)
         
-        # Initialize graph builder
+        # Initialize graph builder with permission callback
         self.graph_builder = GraphBuilder(
             llm_manager,
             mcp_client,
             db_manager,
-            self.context_manager
+            self.context_manager,
+            permission_callback
         )
         
         logger.info("Workflow manager initialized")

@@ -22,6 +22,7 @@ try:
     from ui.main_window import MainWindow
     from core.llm_manager import LLMManager
     from mcp.client import MCPClient
+    from mcp.servers.filesystem_server import FilesystemServer
     from workflows.workflow_manager import WorkflowManager
 except ImportError:
     # Fall back to src prefix (for PyInstaller bundle)
@@ -31,6 +32,7 @@ except ImportError:
     from src.ui.main_window import MainWindow
     from src.core.llm_manager import LLMManager
     from src.mcp.client import MCPClient
+    from src.mcp.servers.filesystem_server import FilesystemServer
     from src.workflows.workflow_manager import WorkflowManager
 
 logger = logging.getLogger(__name__)
@@ -76,7 +78,13 @@ async def initialize_app() -> tuple[DatabaseManager, EncryptionManager, LLMManag
     mcp_client = MCPClient(db_manager)
     logger.info("MCP client initialized")
     
-    # Initialize workflow manager
+    # Register built-in filesystem server
+    # Allow access to entire filesystem (user's responsibility to use safely)
+    filesystem_server = FilesystemServer(allowed_paths=["C:\\", str(Path.home())])
+    mcp_client.register_builtin_server("filesystem", filesystem_server)
+    logger.info("Registered built-in filesystem server with 10 tools")
+    
+    # Initialize workflow manager (permission callback will be set later)
     workflow_manager = WorkflowManager(llm_manager, mcp_client, db_manager)
     logger.info("Workflow manager initialized")
     
@@ -112,6 +120,38 @@ def main():
             
             # Create and show main window
             main_window = MainWindow(db_manager)
+            
+            # Create permission callback that shows dialog
+            async def permission_callback(tool_name, arguments):
+                """Request user permission for tool execution."""
+                from ui.tool_permission_dialog import ToolPermissionDialog
+                from PySide6.QtCore import QTimer
+                
+                # Need to run dialog in main thread
+                result = [False, False]  # [approved, always_approve]
+                
+                def show_dialog():
+                    approved, always_approve = ToolPermissionDialog.request_permission(
+                        tool_name, arguments, main_window
+                    )
+                    result[0] = approved
+                    result[1] = always_approve
+                
+                # Run dialog synchronously in Qt event loop
+                QTimer.singleShot(0, show_dialog)
+                
+                # Wait for dialog to complete (simple wait)
+                await asyncio.sleep(0.1)
+                while QApplication.instance().hasPendingEvents():
+                    QApplication.processEvents()
+                    await asyncio.sleep(0.05)
+                
+                return result[0], result[1]
+            
+            # Set permission callback in workflow manager
+            workflow_manager.permission_callback = permission_callback
+            workflow_manager.graph_builder.permission_callback = permission_callback
+            
             main_window.chat_widget.set_workflow_manager(workflow_manager)
             
             # Load conversation threads
